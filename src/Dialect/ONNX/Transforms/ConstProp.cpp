@@ -2514,9 +2514,12 @@ class ConstFoldDequantizeLinearOnConst
     : public OpRewritePattern<ONNXDequantizeLinearOp> {
 public:
   ConstFoldDequantizeLinearOnConst(
-      MLIRContext *context, bool foldWeights = false)
+      MLIRContext *context, bool foldWeights = false,
+      ArrayRef<std::string> foldConsumers = {})
       : OpRewritePattern<ONNXDequantizeLinearOp>(context),
-        foldWeights(foldWeights) {}
+        foldWeights(foldWeights) {
+    this->foldConsumers.insert(foldConsumers.begin(), foldConsumers.end());
+  }
 
   LogicalResult matchAndRewrite(
       ONNXDequantizeLinearOp dqOp, PatternRewriter &rewriter) const override {
@@ -2548,7 +2551,8 @@ public:
     if (!floatType)
       return rewriter.notifyMatchFailure(dqOp, "non-floating-point output");
 
-    if (!foldWeights && !onlyFeedsConstantIsland(dqOp.getY()))
+    if (!foldWeights && !onlyFeedsFoldConsumers(dqOp.getY()) &&
+        !onlyFeedsConstantIsland(dqOp.getY()))
       return rewriter.notifyMatchFailure(
           dqOp, "not confined to a constant island");
 
@@ -2640,6 +2644,17 @@ public:
   }
 
 private:
+  // True if every user of `value` is one of the ops named in `foldConsumers`
+  // (e.g. ops that run on the CPU), so the dequantized constant is never
+  // needed in quantized form.
+  bool onlyFeedsFoldConsumers(Value value) const {
+    if (foldConsumers.empty() || value.use_empty())
+      return false;
+    return llvm::all_of(value.getUsers(), [&](Operation *user) {
+      return foldConsumers.contains(user->getName().getStringRef());
+    });
+  }
+
   static double pick(ArrayRef<double> v, int64_t channel) {
     return v.size() == 1 ? v[0] : v[channel];
   }
@@ -2694,6 +2709,7 @@ private:
   }
 
   bool foldWeights;
+  StringSet<> foldConsumers;
 };
 
 // Drop an idempotent Q-DQ pair sitting on a bare integer constant. Pattern:
@@ -2842,8 +2858,8 @@ void ConstPropONNXToONNXPass::runOnOperation() {
 
   RewritePatternSet patterns(context);
   getConstPropONNXToONNXPatterns(patterns, enableQDQ, enableQuantConstFold,
-      maxLoopUnrollCount, enableDequantConstFold,
-      enableDequantConstFoldWeights);
+      maxLoopUnrollCount, enableDequantConstFold, enableDequantConstFoldWeights,
+      dequantConstFoldConsumers);
   onnx_mlir::ResultNamesUpdater rnUpdater;
   if (failed(applyPatternsGreedily(function, std::move(patterns),
           GreedyRewriteConfig().setListener(&rnUpdater))))
@@ -2854,7 +2870,8 @@ void ConstPropONNXToONNXPass::runOnOperation() {
 
 void onnx_mlir::getConstPropONNXToONNXPatterns(RewritePatternSet &patterns,
     bool enableQDQ, bool enableQuantConstFold, int64_t maxLoopUnrollCount,
-    bool enableDequantConstFold, bool enableDequantConstFoldWeights) {
+    bool enableDequantConstFold, bool enableDequantConstFoldWeights,
+    ArrayRef<std::string> dequantConstFoldConsumers) {
   if (isConstantPropagationDisabled())
     return;
   populateWithGenerated(patterns);
@@ -2878,9 +2895,10 @@ void onnx_mlir::getConstPropONNXToONNXPatterns(RewritePatternSet &patterns,
   }
   if (enableQuantConstFold)
     patterns.add<ConstFoldQuantizeLinearOnConst>(patterns.getContext());
-  if (enableDequantConstFold || enableDequantConstFoldWeights)
-    patterns.add<ConstFoldDequantizeLinearOnConst>(
-        patterns.getContext(), enableDequantConstFoldWeights);
+  if (enableDequantConstFold || enableDequantConstFoldWeights ||
+      !dequantConstFoldConsumers.empty())
+    patterns.add<ConstFoldDequantizeLinearOnConst>(patterns.getContext(),
+        enableDequantConstFoldWeights, dequantConstFoldConsumers);
 }
 
 void onnx_mlir::configureConstPropONNXToONNXPass(bool roundFPToInt,
