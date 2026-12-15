@@ -2517,8 +2517,9 @@ public:
       MLIRContext *context, bool foldWeights = false,
       ArrayRef<std::string> foldConsumers = {})
       : OpRewritePattern<ONNXDequantizeLinearOp>(context),
-        foldWeights(foldWeights),
-        foldConsumers(foldConsumers.begin(), foldConsumers.end()) {}
+        foldWeights(foldWeights) {
+    this->foldConsumers.insert(foldConsumers.begin(), foldConsumers.end());
+  }
 
   LogicalResult matchAndRewrite(
       ONNXDequantizeLinearOp dqOp, PatternRewriter &rewriter) const override {
